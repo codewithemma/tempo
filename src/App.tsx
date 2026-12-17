@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import "./App.css";
 
 type Row = {
@@ -53,6 +54,38 @@ export default function App() {
   });
   const [dark, setDark] = useState(localStorage.getItem("theme") === "dark"),
     [message, setMessage] = useState("");
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const checkForUpdate = useCallback(async (showResult = false) => {
+    setCheckingUpdate(true);
+    try {
+      const found = await check({ timeout: 15000 });
+      setUpdate(found);
+      if (showResult && !found) setMessage("Tempo is up to date.");
+    } catch (error) {
+      if (showResult) setMessage(`Could not check for updates: ${error}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+  useEffect(() => {
+    const first = setTimeout(() => void checkForUpdate(), 5000);
+    const timer = setInterval(() => void checkForUpdate(), 6 * 60 * 60 * 1000);
+    return () => { clearTimeout(first); clearInterval(timer); };
+  }, [checkForUpdate]);
+  const installUpdate = async () => {
+    if (!update || installingUpdate) return;
+    setInstallingUpdate(true);
+    setMessage(`Downloading Tempo ${update.version}...`);
+    try {
+      await update.downloadAndInstall();
+      setMessage("Update installed. Restart Tempo to finish.");
+    } catch (error) {
+      setMessage(`Update failed: ${error}`);
+      setInstallingUpdate(false);
+    }
+  };
   const refresh = useCallback(async () => {
     try {
       setRows(
@@ -170,6 +203,12 @@ export default function App() {
           )}
         </header>
         {message && <div className="notice">{message}</div>}
+        {update && <div className="notice update-notice">
+          <span>Tempo {update.version} is available.</span>
+          <button disabled={installingUpdate} onClick={() => void installUpdate()}>
+            {installingUpdate ? "Installing..." : "Install update"}
+          </button>
+        </div>}
         {page === "Overview" && (
           <>
             <div className="metrics">
@@ -306,6 +345,15 @@ export default function App() {
         )}
         {page === "Settings" && (
           <div className="settings">
+            <section>
+              <div className="sectionhead"><h2>Updates</h2><small>Signed releases from GitHub</small></div>
+              <div className="setting">
+                <div><b>Check for updates</b><small>Tempo checks automatically every six hours</small></div>
+                <button disabled={checkingUpdate} onClick={() => void checkForUpdate(true)}>
+                  {checkingUpdate ? "Checking..." : "Check now"}
+                </button>
+              </div>
+            </section>
             <section>
               <div className="sectionhead">
                 <h2>Tracking</h2>
