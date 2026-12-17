@@ -24,12 +24,14 @@ use windows_sys::Win32::{
 };
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Settings {
     idle_minutes: u32,
     collect_titles: bool,
     excluded: String,
     autostart: bool,
     paused: bool,
+    daily_goal_minutes: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -39,6 +41,7 @@ impl Default for Settings {
             excluded: String::new(),
             autostart: false,
             paused: false,
+            daily_goal_minutes: 240,
         }
     }
 }
@@ -52,6 +55,24 @@ struct Row {
     ended: i64,
     category: String,
     idle: bool,
+    project_id: Option<i64>,
+    classification: String,
+}
+#[derive(Serialize)]
+struct Project {
+    id: i64,
+    name: String,
+    archived: bool,
+    app_rule: String,
+    title_rule: String,
+}
+#[derive(Serialize)]
+struct CurrentActivity {
+    app: String,
+    process: String,
+    title: String,
+    started: i64,
+    elapsed: i64,
 }
 #[derive(Clone, PartialEq)]
 struct Focus {
@@ -64,6 +85,7 @@ struct Shared {
     path: PathBuf,
     settings: Mutex<Settings>,
     history_generation: AtomicU64,
+    current_focus: Mutex<Option<(Focus, i64)>>,
 }
 fn now() -> i64 {
     SystemTime::now()
@@ -75,7 +97,21 @@ fn db(path: &PathBuf) -> Result<Connection, String> {
     Connection::open(path).map_err(|e| e.to_string())
 }
 fn init(path: &PathBuf) -> Result<(), String> {
-    db(path)?.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL, title TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER NOT NULL, idle INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS activity_time ON activity(started,ended); CREATE INDEX IF NOT EXISTS activity_process ON activity(process); CREATE TABLE IF NOT EXISTS categories(process TEXT PRIMARY KEY, category TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);").map_err(|e| e.to_string())
+    let c = db(path)?;
+    c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL, title TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER NOT NULL, idle INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS activity_time ON activity(started,ended); CREATE INDEX IF NOT EXISTS activity_process ON activity(process); CREATE TABLE IF NOT EXISTS categories(process TEXT PRIMARY KEY, category TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS classifications(process TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, app_rule TEXT NOT NULL DEFAULT '', title_rule TEXT NOT NULL DEFAULT '');").map_err(|e| e.to_string())?;
+    let has_project = c.prepare("PRAGMA table_info(activity)").map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
+        .filter_map(Result::ok).any(|name| name == "project_id");
+    if !has_project {
+        c.execute("ALTER TABLE activity ADD COLUMN project_id INTEGER", []).map_err(|e| e.to_string())?;
+    }
+    let has_category = c.prepare("PRAGMA table_info(activity)").map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
+        .filter_map(Result::ok).any(|name| name == "category_override");
+    if !has_category {
+        c.execute("ALTER TABLE activity ADD COLUMN category_override TEXT", []).map_err(|e| e.to_string())?;
+    }
+    c.execute_batch("CREATE INDEX IF NOT EXISTS activity_project ON activity(project_id,started);").map_err(|e| e.to_string())
 }
 fn category(process: &str) -> &'static str {
     let p = process.to_ascii_lowercase();
@@ -128,9 +164,14 @@ fn save_row(path: &PathBuf, f: &Focus, start: i64, end: i64) {
         return;
     }
     if let Ok(c) = db(path) {
+        // Lowest project ID wins when multiple active rules match.
+        let project_id: Option<i64> = c.query_row(
+            "SELECT id FROM projects WHERE archived=0 AND (app_rule<>'' OR title_rule<>'') AND (app_rule='' OR instr(lower(?1),lower(app_rule))>0 OR instr(lower(?2),lower(app_rule))>0) AND (title_rule='' OR instr(lower(?3),lower(title_rule))>0) ORDER BY id LIMIT 1",
+            params![f.app, f.process, f.title], |r| r.get(0),
+        ).ok();
         let _ = c.execute(
-            "INSERT INTO activity(app,process,title,started,ended,idle) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![f.app, f.process, f.title, start, end, f.idle],
+            "INSERT INTO activity(app,process,title,started,ended,idle,project_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![f.app, f.process, f.title, start, end, f.idle, if f.idle { None } else { project_id }],
         );
     }
 }
@@ -197,6 +238,7 @@ fn tracking(shared: Arc<Shared>) {
         let mut start = now();
         let mut previous = start;
         let mut last_flush = start;
+        let mut session_start = start;
         let mut generation = shared.history_generation.load(Ordering::Relaxed);
         loop {
             thread::sleep(Duration::from_secs(5));
@@ -207,6 +249,7 @@ fn tracking(shared: Arc<Shared>) {
                 current = None;
                 start = tick;
                 last_flush = tick;
+                session_start = tick;
                 generation = next_generation;
             }
             let f = if cfg.paused {
@@ -232,6 +275,7 @@ fn tracking(shared: Arc<Shared>) {
                 }
                 current = None;
                 start = tick;
+                session_start = tick;
             }
             if f != current {
                 if let Some(ref old) = current {
@@ -244,6 +288,7 @@ fn tracking(shared: Arc<Shared>) {
                     save_row(&shared.path, old, start, end);
                 }
                 current = f;
+                session_start = tick;
                 start = if current.as_ref().is_some_and(|next| next.idle) {
                     (tick - i64::from(idle_seconds()) + i64::from(cfg.idle_minutes) * 60)
                         .clamp(previous, tick)
@@ -257,6 +302,8 @@ fn tracking(shared: Arc<Shared>) {
                 last_flush = tick;
             }
             previous = tick;
+            *shared.current_focus.lock().unwrap() = current.as_ref().filter(|focus| !focus.idle)
+                .map(|focus| (focus.clone(), session_start));
         }
     });
 }
@@ -267,7 +314,7 @@ fn get_activity(
     end: i64,
 ) -> Result<Vec<Row>, String> {
     let c = db(&state.path)?;
-    let mut q = c.prepare("SELECT a.id,a.app,a.process,a.title,MAX(a.started,?1),MIN(a.ended,?2),COALESCE(c.category,''),a.idle FROM activity a LEFT JOIN categories c ON a.process=c.process WHERE a.ended>?1 AND a.started<?2 ORDER BY a.started DESC").map_err(|e| e.to_string())?;
+    let mut q = c.prepare("SELECT a.id,a.app,a.process,a.title,MAX(a.started,?1),MIN(a.ended,?2),COALESCE(a.category_override,c.category,''),a.idle,a.project_id,COALESCE(k.value,'') FROM activity a LEFT JOIN categories c ON a.process=c.process LEFT JOIN classifications k ON a.process=k.process WHERE a.ended>?1 AND a.started<?2 ORDER BY a.started DESC").map_err(|e| e.to_string())?;
     let items = q
         .query_map(params![start, end], |r| {
             let p: String = r.get(2)?;
@@ -285,6 +332,8 @@ fn get_activity(
                     cat
                 },
                 idle: r.get(7)?,
+                project_id: r.get(8)?,
+                classification: r.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -295,6 +344,13 @@ fn get_activity(
 #[tauri::command]
 fn get_settings(state: tauri::State<Arc<Shared>>) -> Settings {
     state.settings.lock().unwrap().clone()
+}
+#[tauri::command]
+fn get_current_activity(state: tauri::State<Arc<Shared>>) -> Option<CurrentActivity> {
+    state.current_focus.lock().unwrap().as_ref().map(|(focus, started)| CurrentActivity {
+        app: focus.app.clone(), process: focus.process.clone(), title: focus.title.clone(),
+        started: *started, elapsed: (now() - started).max(0),
+    })
 }
 fn startup(enabled: bool) -> Result<(), String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
@@ -320,6 +376,9 @@ fn startup(enabled: bool) -> Result<(), String> {
 fn save_settings(state: tauri::State<Arc<Shared>>, settings: Settings) -> Result<(), String> {
     if settings.idle_minutes == 0 || settings.idle_minutes > 120 {
         return Err("Idle threshold must be 1–120 minutes".into());
+    }
+    if settings.daily_goal_minutes > 1440 {
+        return Err("Daily goal must be at most 1440 minutes".into());
     }
     startup(settings.autostart)?;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
@@ -352,6 +411,60 @@ fn set_category(
         return Err("Invalid category".into());
     }
     db(&state.path)?.execute("INSERT INTO categories(process,category) VALUES(?1,?2) ON CONFLICT(process) DO UPDATE SET category=excluded.category", params![process,category]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn set_classification(state: tauri::State<Arc<Shared>>, process: String, value: String) -> Result<(), String> {
+    if !["Productive", "Neutral", "Distracting"].contains(&value.as_str()) {
+        return Err("Invalid classification".into());
+    }
+    db(&state.path)?.execute("INSERT INTO classifications(process,value) VALUES(?1,?2) ON CONFLICT(process) DO UPDATE SET value=excluded.value", params![process,value]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn set_activity_category(state: tauri::State<Arc<Shared>>, id: i64, category: String) -> Result<(), String> {
+    if !["Development", "Browsing", "Communication", "Entertainment", "Productivity", "Other"].contains(&category.as_str()) {
+        return Err("Invalid category".into());
+    }
+    db(&state.path)?.execute("UPDATE activity SET category_override=?1 WHERE id=?2", params![category,id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn get_projects(state: tauri::State<Arc<Shared>>) -> Result<Vec<Project>, String> {
+    let c = db(&state.path)?;
+    let mut q = c.prepare("SELECT id,name,archived,app_rule,title_rule FROM projects ORDER BY archived,name").map_err(|e| e.to_string())?;
+    let result = q.query_map([], |r| Ok(Project { id: r.get(0)?, name: r.get(1)?, archived: r.get(2)?, app_rule: r.get(3)?, title_rule: r.get(4)? }))
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string());
+    result
+}
+#[tauri::command]
+fn save_project(state: tauri::State<Arc<Shared>>, id: Option<i64>, name: String, app_rule: String, title_rule: String, archived: bool) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 100 || app_rule.len() > 100 || title_rule.len() > 200 {
+        return Err("Project name or rule length is invalid".into());
+    }
+    let c = db(&state.path)?;
+    if let Some(id) = id {
+        let changed = c.execute("UPDATE projects SET name=?1,app_rule=?2,title_rule=?3,archived=?4 WHERE id=?5",params![name,app_rule.trim(),title_rule.trim(),archived,id]).map_err(|e| e.to_string())?;
+        if changed == 0 { return Err("Project not found".into()); }
+    } else {
+        c.execute("INSERT INTO projects(name,app_rule,title_rule,archived) VALUES(?1,?2,?3,?4)",params![name,app_rule.trim(),title_rule.trim(),archived]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+#[tauri::command]
+fn assign_activity(state: tauri::State<Arc<Shared>>, id: i64, project_id: Option<i64>) -> Result<(), String> {
+    let c = db(&state.path)?;
+    if let Some(project_id) = project_id {
+        let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND archived=0)",[project_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !found { return Err("Project not found".into()); }
+    }
+    c.execute("UPDATE activity SET project_id=?1 WHERE id=?2 AND idle=0",params![project_id,id]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn delete_activity(state: tauri::State<Arc<Shared>>, id: i64) -> Result<(), String> {
+    db(&state.path)?.execute("DELETE FROM activity WHERE id=?1",[id]).map_err(|e|e.to_string())?;
     Ok(())
 }
 #[tauri::command]
@@ -438,6 +551,7 @@ pub fn run() {
                 path,
                 settings: Mutex::new(settings),
                 history_generation: AtomicU64::new(0),
+                current_focus: Mutex::new(None),
             });
             tracking(shared.clone());
             app.manage(shared.clone());
@@ -480,12 +594,65 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_activity,
             get_settings,
+            get_current_activity,
             save_settings,
             set_paused,
             set_category,
+            set_classification,
+            set_activity_category,
+            get_projects,
+            save_project,
+            assign_activity,
+            delete_activity,
             clear_history,
             export_csv
         ])
         .run(tauri::generate_context!())
         .expect("error running Tempo");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_preserves_existing_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite3");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE activity(id INTEGER PRIMARY KEY,app TEXT NOT NULL,process TEXT NOT NULL,title TEXT NOT NULL,started INTEGER NOT NULL,ended INTEGER NOT NULL,idle INTEGER NOT NULL DEFAULT 0); INSERT INTO activity(app,process,title,started,ended,idle) VALUES('Code','Code.exe','project',10,20,0);").unwrap();
+        drop(c);
+        init(&path).unwrap();
+        init(&path).unwrap();
+        let c = db(&path).unwrap();
+        let count: i64 = c.query_row("SELECT COUNT(*) FROM activity WHERE app='Code' AND started=10 AND ended=20",[],|r|r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn project_rules_require_both_fields_and_use_earliest_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.sqlite3");
+        init(&path).unwrap();
+        let c = db(&path).unwrap();
+        c.execute("INSERT INTO projects(name,app_rule,title_rule) VALUES('Wrong title','Code','other')",[]).unwrap();
+        c.execute("INSERT INTO projects(name,app_rule,title_rule) VALUES('First match','Code','onengs')",[]).unwrap();
+        c.execute("INSERT INTO projects(name,app_rule,title_rule) VALUES('Second match','Code','onengs')",[]).unwrap();
+        drop(c);
+        save_row(&path, &Focus { app: "Code".into(), process: "Code.exe".into(), title: "onengs-empire".into(), idle: false }, 10, 20);
+        let c = db(&path).unwrap();
+        let assigned: Option<i64> = c.query_row("SELECT project_id FROM activity",[],|r|r.get(0)).unwrap();
+        assert_eq!(assigned, Some(2));
+    }
+
+    #[test]
+    fn old_settings_gain_a_daily_goal_without_losing_preferences() {
+        let old = r#"{"idle_minutes":10,"collect_titles":false,"excluded":"private.exe","autostart":false,"paused":true}"#;
+        let parsed: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.idle_minutes, 10);
+        assert!(!parsed.collect_titles);
+        assert_eq!(parsed.excluded, "private.exe");
+        assert!(parsed.paused);
+        assert_eq!(parsed.daily_goal_minutes, 240);
+    }
 }
